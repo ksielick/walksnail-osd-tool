@@ -361,6 +361,7 @@ pub fn spawn_encoder(
 
     encoder_command
         .create_no_window()
+        .args(video_encoder.device_args())
         .format("rawvideo")
         .pix_fmt("rgba")
         .size(final_width, final_height)
@@ -401,11 +402,19 @@ pub fn spawn_encoder(
         UpscaleTarget::None => {}
     }
 
+    if let Some(filter) = video_encoder.upload_filter() {
+        filters.push(filter.to_string());
+    }
+
     if !filters.is_empty() {
         encoder_command.args(["-vf", &filters.join(",")]);
     }
 
-    encoder_command.pix_fmt("yuv420p").codec_video(&video_encoder.name);
+    // With an upload filter the encoder receives GPU frames, so no software pixel format can be requested
+    if video_encoder.upload_filter().is_none() {
+        encoder_command.pix_fmt("yuv420p");
+    }
+    encoder_command.codec_video(&video_encoder.name);
 
     match audio_mode {
         EncoderAudioMode::None => {}
