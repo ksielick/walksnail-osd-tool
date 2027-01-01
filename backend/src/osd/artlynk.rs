@@ -1,4 +1,4 @@
-use std::{path::Path, process::Command, time::Duration};
+use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
 
 use regex::Regex;
 
@@ -69,10 +69,96 @@ fn extract_sei_data(ffmpeg_path: &Path, video_path: &Path, max_duration: Option<
     entries
 }
 
-/// Parse an MSP `DisplayPort` payload from hex string.
-/// Returns a list of (row, col, `glyph_index`) tuples.
+/// Length of the header in front of the MSP commands: command count (1 byte), packet counter (4 bytes),
+/// reserved (2 bytes), total length (2 bytes, big endian) and full frame flag (1 byte).
+const PACKET_HEADER_BYTES: usize = 10;
+
+/// One decoded OSD packet.
+#[derive(Debug, PartialEq, Eq)]
+struct OsdPacket {
+    /// `true` if the packet describes the whole screen, `false` if it only contains the characters that changed.
+    is_full_frame: bool,
+    /// (row, col, `glyph_index`) tuples. Blanks are included because they erase characters drawn earlier.
+    glyphs: Vec<(u8, u8, u16)>,
+}
+
+/// Accumulates full and partial OSD packets into the complete screen content.
+#[derive(Default)]
+struct OsdScreen {
+    cells: BTreeMap<(u8, u8), u16>,
+}
+
+impl OsdScreen {
+    fn apply(&mut self, packet: &OsdPacket) {
+        if packet.is_full_frame {
+            self.cells.clear();
+        }
+        for &(row, col, index) in &packet.glyphs {
+            if usize::from(row) >= GRID_HEIGHT || usize::from(col) >= GRID_WIDTH {
+                continue;
+            }
+            if index == 0x00 || index == 0x20 {
+                self.cells.remove(&(row, col));
+            } else {
+                self.cells.insert((row, col), index);
+            }
+        }
+    }
+
+    fn to_frame(&self, time_millis: u32) -> Frame {
+        let glyphs = self
+            .cells
+            .iter()
+            .map(|(&(row, col), &index)| Glyph {
+                index,
+                grid_position: GridPosition {
+                    x: u32::from(col),
+                    y: u32::from(row),
+                },
+            })
+            .collect();
+        Frame { time_millis, glyphs }
+    }
+}
+
+/// Parse a packet by following its header and the length prefix of every command.
+/// Returns `None` if the data does not have exactly this structure.
 #[allow(clippy::cast_possible_truncation)]
-fn parse_msp_payload(hex_string: &str) -> Option<Vec<(u8, u8, u16)>> {
+fn parse_structured_packet(data: &[u8]) -> Option<OsdPacket> {
+    let header = data.get(..PACKET_HEADER_BYTES)?;
+    let total_length = usize::from(u16::from_be_bytes([header[7], header[8]]));
+    if total_length != data.len() || header[9] > 1 {
+        return None;
+    }
+
+    let mut glyphs = Vec::new();
+    let mut rest = &data[PACKET_HEADER_BYTES..];
+    while let Some((&payload_length, tail)) = rest.split_first() {
+        // The length counts the payload after the b6 command byte
+        let command_length = usize::from(payload_length) + 1;
+        let command = tail.get(..command_length)?;
+        if command[0] != 0xb6 {
+            return None;
+        }
+        // 03 = write string: ROW COL ATTR followed by the characters
+        if let [_, 0x03, row, col, attribute, characters @ ..] = command {
+            for (j, &character) in characters.iter().enumerate() {
+                let index = (u16::from(attribute & 0x03) << 8) | u16::from(character);
+                glyphs.push((*row, col.saturating_add(j as u8), index));
+            }
+        }
+        rest = &tail[command_length..];
+    }
+
+    Some(OsdPacket {
+        is_full_frame: header[9] == 1,
+        glyphs,
+    })
+}
+
+/// Parse an MSP `DisplayPort` payload from hex string.
+#[allow(clippy::cast_possible_truncation)]
+fn parse_msp_payload(hex_string: &str) -> Option<OsdPacket> {
     // 1. Clean the string: remove address prefixes like "00000010:" and colons
     // showinfo often formats SEI data with address prefixes.
     let mut cleaned = String::with_capacity(hex_string.len());
@@ -115,6 +201,11 @@ fn parse_msp_payload(hex_string: &str) -> Option<Vec<(u8, u8, u16)>> {
         return None;
     }
 
+    if let Some(packet) = parse_structured_packet(&data) {
+        return Some(packet);
+    }
+
+    // Unknown packet layout: fall back to searching for commands and treat the packet as a full frame.
     // Find all occurrences of the command prefix b6 03 (MSP DisplayPort Write String)
     let mut command_offsets = Vec::new();
     for i in 0..(data.len().saturating_sub(1)) {
@@ -166,7 +257,10 @@ fn parse_msp_payload(hex_string: &str) -> Option<Vec<(u8, u8, u16)>> {
     if active_glyphs.is_empty() {
         None
     } else {
-        Some(active_glyphs)
+        Some(OsdPacket {
+            is_full_frame: true,
+            glyphs: active_glyphs,
+        })
     }
 }
 
@@ -196,36 +290,19 @@ pub fn extract_osd_from_video(ffmpeg_path: &Path, video_path: &Path) -> Result<O
         return Ok(None);
     }
 
+    // Most packets only contain the characters that changed, so build up the complete screen for every frame.
     let mut frames = Vec::new();
+    let mut screen = OsdScreen::default();
 
     for (pts, hex_line) in &entries {
-        let Some(glyphs_raw) = parse_msp_payload(hex_line) else {
+        let Some(packet) = parse_msp_payload(hex_line) else {
             continue;
         };
+        screen.apply(&packet);
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let ts_ms = (*pts * 1000.0) as u32;
-
-        let glyphs: Vec<Glyph> = glyphs_raw
-            .into_iter()
-            .filter(|&(row, col, idx)| {
-                (col as usize) < GRID_WIDTH && (row as usize) < GRID_HEIGHT && idx != 0x00 && idx != 0x20
-            })
-            .map(|(row, col, idx)| Glyph {
-                index: idx,
-                grid_position: GridPosition {
-                    x: u32::from(col),
-                    y: u32::from(row),
-                },
-            })
-            .collect();
-
-        if !glyphs.is_empty() {
-            frames.push(Frame {
-                time_millis: ts_ms,
-                glyphs,
-            });
-        }
+        frames.push(screen.to_frame(ts_ms));
     }
 
     if frames.is_empty() {
@@ -264,4 +341,59 @@ pub fn extract_osd_from_video(ffmpeg_path: &Path, video_path: &Path) -> Result<O
     }
 
     Ok(Some(osd_file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Recorded partial packets, as printed by ffmpeg (every third byte is filler).
+    const HORIZON_ONLY: &str = "0100ff0031ff2600ff0000ff1b00ff0fb6ff030dff1500ff8484ff8383ff8382ff8282ff8181ff81";
+    const TWO_COMMANDS: &str =
+        "0200ff0031ff2900ff0000ff2200ff05b6ff0304ff0500ff360fffb603ff0d15ff0084ff8483ff8383ff8282ff8281ff8181";
+
+    fn packet(is_full_frame: bool, glyphs: &[(u8, u8, u16)]) -> OsdPacket {
+        OsdPacket {
+            is_full_frame,
+            glyphs: glyphs.to_vec(),
+        }
+    }
+
+    #[test]
+    fn parse_partial_packet() {
+        let parsed = parse_msp_payload(HORIZON_ONLY).unwrap();
+        assert!(!parsed.is_full_frame);
+        assert_eq!(parsed.glyphs.len(), 11);
+        assert_eq!(parsed.glyphs[0], (13, 21, 0x84));
+        assert_eq!(parsed.glyphs[10], (13, 31, 0x81));
+    }
+
+    #[test]
+    fn parse_multiple_commands_without_length_bytes_as_glyphs() {
+        let parsed = parse_msp_payload(TWO_COMMANDS).unwrap();
+        assert_eq!(parsed.glyphs.len(), 12);
+        assert_eq!(parsed.glyphs[0], (4, 5, 0x36));
+        assert_eq!(parsed.glyphs[1], (13, 21, 0x84));
+    }
+
+    #[test]
+    fn packet_counter_is_not_mistaken_for_a_command() {
+        // Packet counter 0x0031b603 contains the write string prefix b6 03
+        let data = [1, 0, 0x31, 0xb6, 0x03, 0, 0, 0, 16, 1, 5, 0xb6, 0x03, 2, 4, 0, 0x36];
+        assert_eq!(parse_structured_packet(&data), None, "wrong total length");
+        let mut data = data;
+        data[8] = 17;
+        assert_eq!(parse_structured_packet(&data), Some(packet(true, &[(2, 4, 0x36)])));
+    }
+
+    #[test]
+    fn partial_packets_keep_and_erase_existing_characters() {
+        let mut screen = OsdScreen::default();
+        screen.apply(&packet(true, &[(0, 0, 0x41), (0, 1, 0x42), (5, 5, 0x43)]));
+        screen.apply(&packet(false, &[(0, 1, 0x20), (5, 5, 0x44)]));
+        assert_eq!(screen.cells, BTreeMap::from([((0, 0), 0x41), ((5, 5), 0x44)]));
+
+        screen.apply(&packet(true, &[(1, 1, 0x45)]));
+        assert_eq!(screen.cells, BTreeMap::from([((1, 1), 0x45)]));
+    }
 }
