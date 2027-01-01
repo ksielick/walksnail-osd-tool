@@ -44,6 +44,29 @@ impl Encoder {
         }
     }
 
+    /// Whether this is a VAAPI encoder, which only accepts frames that were uploaded to the GPU.
+    #[must_use]
+    pub fn is_vaapi(&self) -> bool {
+        self.name.ends_with("_vaapi")
+    }
+
+    /// Global ffmpeg arguments needed by this encoder. These must come before the first input.
+    #[must_use]
+    pub fn device_args(&self) -> &'static [&'static str] {
+        if self.is_vaapi() {
+            // Without a device path ffmpeg picks the default render node
+            &["-init_hw_device", "vaapi=va", "-filter_hw_device", "va"]
+        } else {
+            &[]
+        }
+    }
+
+    /// Filter that has to be the last one before the encoder, if any.
+    #[must_use]
+    pub fn upload_filter(&self) -> Option<&'static str> {
+        self.is_vaapi().then_some("format=nv12,hwupload")
+    }
+
     #[tracing::instrument(ret)]
     pub fn get_available_encoders(ffmpeg_path: &PathBuf) -> Vec<Self> {
         #[rustfmt::skip]
@@ -123,20 +146,15 @@ impl Encoder {
         let mut command = Command::new(ffmpeg_path);
 
         command
-            .args([
-                "-hide_banner",
-                "-f",
-                "lavfi",
-                "-i",
-                "nullsrc",
-                "-c:v",
-                &encoder.name,
-                "-frames:v",
-                "1",
-                "-f",
-                "null",
-                "-",
-            ])
+            .arg("-hide_banner")
+            .args(encoder.device_args())
+            .args(["-f", "lavfi", "-i", "nullsrc"]);
+        if let Some(filter) = encoder.upload_filter() {
+            command.args(["-vf", filter]);
+        }
+
+        command
+            .args(["-c:v", &encoder.name, "-frames:v", "1", "-f", "null", "-"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
 
